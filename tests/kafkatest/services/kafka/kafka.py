@@ -1621,11 +1621,27 @@ class KafkaService(KafkaPathResolverMixin, JmxMixin, Service):
         self.start_node(node, timeout_sec)
         self.concurrent_start = orig_concurrent_start
 
-    def _describe_topic_line_for_partition(self, partition, describe_topic_output):
+    def _describe_topic_line_for_partition(self, partition, describe_topic_output, topic=None):
         # Lines look like this: Topic: test_topic	Partition: 0	Leader: 3	Replicas: 3,2	Isr: 3,2
         grep_for = "Partition: %i\t" % (partition) # be sure to include trailing tab, otherwise 1 might match 10 (for example)
-        found_lines = [line for line in describe_topic_output.splitlines() if grep_for in line]
-        return None if not found_lines else found_lines[0]
+        for line in describe_topic_output.splitlines():
+            # --topic accepts a regex, so a literal topic name containing dots can match other topics.
+            if topic is not None and not line.lstrip().startswith(f"Topic: {topic}\t"):
+                continue
+            if grep_for in line:
+                return line
+        return None
+
+    def leader_and_isr(self, topic, partition=0):
+        """Return the leader ID and ISR IDs from a single partition description."""
+        line = self._describe_topic_line_for_partition(partition, self.describe_topic(topic), topic=topic)
+        if not line:
+            raise Exception(f"Error finding partition state for {topic}-{partition}")
+        self.logger.debug(line)
+        fields = dict(field.split(": ", 1) for field in line.split("\t") if ": " in field)
+        leader = fields["Leader"]
+        isr = {int(broker) for broker in fields["Isr"].split(",") if broker}
+        return (None if leader in ("none", "-1") else int(leader)), isr
 
     def isr_idx_list(self, topic, partition=0, node=None, offline_nodes=[]):
         """ Get in-sync replica list the given topic and partition.

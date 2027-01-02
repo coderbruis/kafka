@@ -13,6 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from contextlib import ExitStack
+from uuid import uuid4
+
 from ducktape.utils.util import wait_until
 from ducktape.mark import matrix
 from ducktape.mark.resource import cluster
@@ -21,39 +25,22 @@ from kafkatest.services.kafka import KafkaService, quorum
 from kafkatest.services.verifiable_producer import VerifiableProducer
 from kafkatest.services.console_consumer import ConsoleConsumer
 from kafkatest.tests.produce_consume_validate import ProduceConsumeValidateTest
-from kafkatest.utils import is_int
+from kafkatest.utils import is_int, validate_delivery
 from kafkatest.utils.remote_account import path_exists
-
-def select_node(test, broker_type, topic):
-    """ Discover node of requested type. For leader type, discovers leader for our topic and partition 0
-    """
-    if broker_type == "leader":
-        node = test.kafka.leader(topic, partition=0)
-    elif broker_type == "follower":
-        leader = test.kafka.leader(topic, partition=0)
-        node = [replica for replica in test.kafka.replicas(topic, partition=0) if replica != leader][0]
-    elif broker_type == "controller":
-        node = test.kafka.controller()
-    else:
-        raise Exception("Unexpected broker type %s." % (broker_type))
-
-    return node
 
 
 class LogDirFailureTest(ProduceConsumeValidateTest):
-    """
-    Note that consuming is a bit tricky, at least with console consumer. The goal is to consume all messages
-    (foreach partition) in the topic. In this case, waiting for the last message may cause the consumer to stop
-    too soon since console consumer is consuming multiple partitions from a single thread and therefore we lose
-    ordering guarantees.
+    """Verify replication and continued service when a leader or follower loses one log directory.
 
-    Waiting on a count of consumed messages can be unreliable: if we stop consuming when num_consumed == num_acked,
-    we might exit early if some messages are duplicated (though not an issue here since producer retries==0)
+    The consumer starts before the producer and may read records whose acknowledgments never
+    reach the producer. Stopping when the consumed and acknowledged counts match could therefore
+    leave some acknowledged records unread.
 
-    Therefore rely here on the consumer.timeout.ms setting which times out on the interval between successively
-    consumed messages. Since we run the producer to completion before running the consumer, this is a reliable
-    indicator that nothing is left to consume.
+    After stopping the producer, we wait for the console consumer to exit on its idle timeout
+    (--timeout-ms), then verify that it consumed every acknowledged record.
     """
+
+    DISK_SIZE_MB = 64
 
     def __init__(self, test_context):
         """:type test_context: ducktape.tests.test.TestContext"""
@@ -68,13 +55,10 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
                                       self.topic1: {"partitions": 1, "replication-factor": 3, "configs": {"min.insync.replicas": 1}},
                                       self.topic2: {"partitions": 1, "replication-factor": 3, "configs": {"min.insync.replicas": 2}}
                                   },
-                                  # Set log.roll.ms to 3 seconds so that broker will detect disk error sooner when it creates log segment
-                                  # Otherwise broker will still be able to read/write the log file even if the log directory is inaccessible.
                                   server_prop_overrides=[
                                       [config_property.OFFSETS_TOPIC_NUM_PARTITIONS, "1"],
                                       [config_property.LOG_FLUSH_INTERVAL_MESSAGE, "5"],
-                                      [config_property.REPLICA_HIGHWATERMARK_CHECKPOINT_INTERVAL_MS, "60000"],
-                                      [config_property.LOG_ROLL_TIME_MS, "3000"]
+                                      [config_property.REPLICA_HIGHWATERMARK_CHECKPOINT_INTERVAL_MS, "60000"]
                                   ])
 
         self.producer_throughput = 1000
@@ -87,86 +71,135 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
 
     @cluster(num_nodes=10)
     @matrix(bounce_broker=[False, True], broker_type=["leader", "follower"], security_protocol=["PLAINTEXT"], metadata_quorum=[quorum.isolated_kraft])
-    def test_replication_with_disk_failure(self, bounce_broker, security_protocol, broker_type, metadata_quorum):
-        """Replication tests.
-        These tests verify that replication provides simple durability guarantees by checking that data acked by
-        brokers is still available for consumption in the face of various failure scenarios.
-
-        Setup: 3 kafka nodes, 1 topic with partitions=3, replication-factor=3, and min.insync.replicas=2
-               and another topic with partitions=3, replication-factor=3, and min.insync.replicas=1
-            - Produce messages in the background
-            - Consume messages in the background
-            - Drive broker failures (shutdown, or bounce repeatedly with kill -15 or kill -9)
-            - When done driving failures, stop producing, and finish consuming
-            - Validate that every acked message was consumed
-        """
-
+    @matrix(bounce_broker=[False], broker_type=["leader", "follower"], security_protocol=["PLAINTEXT"],
+            metadata_quorum=[quorum.isolated_kraft], disk_full=[True])
+    def test_replication_with_disk_failure(self, bounce_broker, security_protocol, broker_type, metadata_quorum, disk_full=False):
+        """Verify delivery and continued service when a replica's log directory becomes read-only or full."""
         self.kafka.security_protocol = security_protocol
         self.kafka.interbroker_security_protocol = security_protocol
         if self.kafka.quorum_info.using_kraft:
             controller_quorum = self.kafka.controller_quorum
             controller_quorum.controller_security_protocol = security_protocol
             controller_quorum.intercontroller_security_protocol = security_protocol
-        self.kafka.start()
+        with ExitStack() as cleanup:
+            log_dir = KafkaService.DATA_LOG_DIR_2
+            if disk_full:
+                # Exercise ENOSPC on log append. Writing a new mmap index page on a full tmpfs can cause SIGBUS.
+                self.kafka.topics[self.topic2]["configs"]["index.interval.bytes"] = self.DISK_SIZE_MB * 1024 * 1024
+                # The leader is only known after startup. Give each broker a separate, bounded second disk
+                # outside PERSISTENT_ROOT, which KafkaService cleans before formatting the log directories.
+                log_dir = f"/mnt/kafka-full-disk-{uuid4().hex}"
+                for node in self.kafka.nodes:
+                    node.account.ssh(f"mkdir {log_dir}")
+                    cleanup.push(self._cleanup(node.account.ssh, f"rmdir {log_dir}"))
+                    node.account.ssh(f"sudo mount -t tmpfs -o size={self.DISK_SIZE_MB}m,mode=700,uid=$(id -u) tmpfs {log_dir}")
+                    cleanup.push(self._cleanup(node.account.ssh, f"sudo umount {log_dir}"))
+                    node.config[config_property.LOG_DIRS] = f"{KafkaService.DATA_LOG_DIR_1},{log_dir}"
+                cleanup.push(self._cleanup(self.kafka.stop))
+            else:
+                # chmod does not affect open files, so roll quickly to force creation of a new segment.
+                self.kafka.server_prop_overrides.append([config_property.LOG_ROLL_TIME_MS, "3000"])
 
+            if broker_type == "follower" and not bounce_broker:
+                # The leader can still wait for a recently caught-up follower after it leaves the ISR.
+                for node in self.kafka.nodes:
+                    node.config["replica.lag.time.max.ms"] = "10000"
+
+            self.kafka.start()
+            self._verify_replication(broker_type, bounce_broker, log_dir, disk_full)
+
+    def _cleanup(self, action, *args):
+        # Keep the first failure while still attempting every cleanup action.
+        def run(exc_type, exc, traceback):
+            try:
+                action(*args)
+            except Exception:
+                if exc is None:
+                    raise
+                self.logger.exception("Failed to run %s with %s", action, args)
+        return run
+
+    def _leader_with_isr(self, expected_isr):
+        leader, isr = self.kafka.leader_and_isr(self.topic2)
+        if isr == expected_isr and leader in isr:
+            return self.kafka.get_node(leader)
+        return None
+
+    def _select_broker(self, broker_type, broker_ids, log_dir):
+        target = None
+
+        def ready():
+            nonlocal target
+            leader = self._leader_with_isr(broker_ids)
+            if leader is None:
+                target = None
+                return False
+
+            candidates = [leader] if broker_type == "leader" else [node for node in self.kafka.nodes if node != leader]
+            if target in candidates:
+                return True
+
+            # Recheck the layout on each new target, then confirm its role and ISR in the next snapshot.
+            target = candidates[0]
+            for path in [f"{KafkaService.DATA_LOG_DIR_1}/{self.topic1}-0", f"{log_dir}/{self.topic2}-0",
+                         f"{KafkaService.DATA_LOG_DIR_1}/__consumer_offsets-0"]:
+                assert path_exists(target, path), f"{path} should exist on broker {self.kafka.idx(target)}"
+            return False
+
+        wait_until(ready, timeout_sec=60,
+                   err_msg=f"Expected a stable {broker_type} for {self.topic2}-0 with ISR {broker_ids}")
+        return target
+
+    def _verify_replication(self, broker_type, bounce_broker, log_dir, disk_full):
         try:
             # Initialize producer/consumer for topic2
             self.producer = VerifiableProducer(self.test_context, self.num_producers, self.kafka, self.topic2,
                                                throughput=self.producer_throughput)
+            if broker_type == "follower" and not bounce_broker:
+                # If all in-flight requests stall, allow a new append to advance the high watermark
+                # after replica.lag.time.max.ms but before check_producing's 30-second timeout.
+                self.producer.request_timeout_sec = 15
             self.consumer = ConsoleConsumer(self.test_context, self.num_consumers, self.kafka, self.topic2, group_id="test-consumer-group-1",
                                             consumer_timeout_ms=60000, message_validator=is_int)
             self.start_producer_and_consumer()
 
-            # Get a replica of the partition of topic2 and make its log directory offline by changing the log dir's permission.
-            # We assume that partition of topic2 is created in the second log directory of respective brokers.
-            broker_node = select_node(self, broker_type, self.topic2)
+            # All three brokers host this partition. Choose the target only after all replicas are in sync.
+            broker_ids = {self.kafka.idx(node) for node in self.kafka.nodes}
+            broker_node = self._select_broker(broker_type, broker_ids, log_dir)
             broker_idx = self.kafka.idx(broker_node)
-            assert broker_idx in self.kafka.isr_idx_list(self.topic2), \
-                   "Broker %d should be in isr set %s" % (broker_idx, str(self.kafka.isr_idx_list(self.topic2)))
+            expected_isr = broker_ids - {broker_idx}
 
-            # Verify that topic1 and the consumer offset topic is in the first log directory and topic2 is in the second log directory
-            topic_1_partition_0 = KafkaService.DATA_LOG_DIR_1 + "/test_topic_1-0"
-            topic_2_partition_0 = KafkaService.DATA_LOG_DIR_2 + "/test_topic_2-0"
-            offset_topic_partition_0 = KafkaService.DATA_LOG_DIR_1 + "/__consumer_offsets-0"
-            for path in [topic_1_partition_0, topic_2_partition_0, offset_topic_partition_0]:
-                assert path_exists(broker_node, path), "%s should exist" % path
-
-            self.logger.debug("Making log dir %s inaccessible" % (KafkaService.DATA_LOG_DIR_2))
-            cmd = "chmod a-w %s -R" % (KafkaService.DATA_LOG_DIR_2)
-            broker_node.account.ssh(cmd, allow_fail=False)
+            if disk_full:
+                # Check the mount and bound the write even if the filesystem is unexpectedly larger.
+                broker_node.account.ssh(
+                    f"findmnt --mountpoint {log_dir} --types tmpfs && "
+                    f"LC_ALL=C dd if=/dev/zero of={log_dir}/fill bs=1M count={self.DISK_SIZE_MB + 1} 2>&1 "
+                    "| grep -F 'No space left on device'")
+                wait_until(lambda: self._only_full_dir_offline(broker_node, log_dir), timeout_sec=60,
+                           err_msg=f"Broker {broker_idx} did not take the full log directory {log_dir} offline")
+            else:
+                broker_node.account.ssh(f"chmod a-w {log_dir} -R")
 
             if bounce_broker:
                 self.kafka.restart_node(broker_node, clean_shutdown=True)
 
-            # Verify the following:
-            # 1) The broker with offline log directory is not the leader of the partition of topic2
-            # 2) The broker with offline log directory is not in the ISR
-            # 3) The broker with offline log directory is still online
-            # 4) Messages can still be produced and consumed from topic2
-            wait_until(lambda: self.kafka.leader(self.topic2, partition=0) != broker_node,
-                       timeout_sec=60,
-                       err_msg="Broker %d should not be leader of topic %s and partition 0" % (broker_idx, self.topic2))
-            assert self.kafka.alive(broker_node), "Broker %d should be still online" % (broker_idx)
-            wait_until(lambda: broker_idx not in self.kafka.isr_idx_list(self.topic2),
-                       timeout_sec=60,
-                       err_msg="Broker %d should not be in isr set %s" % (broker_idx, str(self.kafka.isr_idx_list(self.topic2))))
+            wait_until(lambda: self._leader_with_isr(expected_isr) is not None, timeout_sec=60,
+                       err_msg=f"Expected {self.topic2}-0 to have ISR {expected_isr} and a leader in that ISR")
+            assert self.kafka.alive(broker_node), f"Broker {broker_idx} should still be online"
 
             self.stop_producer_and_consumer()
             self.validate()
 
             # Shutdown all other brokers so that the broker with offline log dir is the only online broker
-            offline_nodes = []
-            for node in self.kafka.nodes:
-                if broker_node != node:
-                    offline_nodes.append(node)
-                    self.logger.debug("Hard shutdown broker %d" % (self.kafka.idx(node)))
-                    self.kafka.stop_node(node)
+            other_brokers = [node for node in self.kafka.nodes if node != broker_node]
+            for node in other_brokers:
+                self.kafka.stop_node(node)
 
             # Verify the following:
             # 1) The broker with offline directory is the only in-sync broker of the partition of topic1
             # 2) Messages can still be produced and consumed from topic1
             self.producer = VerifiableProducer(self.test_context, self.num_producers, self.kafka, self.topic1,
-                                               throughput=self.producer_throughput, offline_nodes=offline_nodes)
+                                               throughput=self.producer_throughput, offline_nodes=other_brokers)
             self.consumer = ConsoleConsumer(self.test_context, self.num_consumers, self.kafka, self.topic1, group_id="test-consumer-group-2",
                                             consumer_timeout_ms=90000, message_validator=is_int)
             self.consumer_start_timeout_sec = 90
@@ -182,3 +215,22 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
             for s in self.test_context.services:
                 self.mark_for_collect(s)
             raise
+
+    def validate(self):
+        # The default data-file search does not cover the separately mounted log directory.
+        acked = self.producer.acked
+        consumed = self.consumer.messages_consumed[1]
+        self.logger.info("Number of acked records: %d", len(acked))
+        self.logger.info("Number of consumed records: %d", len(consumed))
+        succeeded, error_msg = validate_delivery(acked, consumed, self.enable_idempotence)
+        assert succeeded, f"{self.producer.topic}: {error_msg}"
+
+    def _only_full_dir_offline(self, node, log_dir):
+        script = self.kafka.path.script("kafka-log-dirs.sh", node)
+        cmd = f"{script} --bootstrap-server {self.kafka.bootstrap_servers()} --describe --broker-list {self.kafka.idx(node)}"
+        output = self.kafka.run_cli_tool(node, cmd)
+        directories = json.loads(output.splitlines()[-1])["brokers"][0]["logDirs"]
+        return {d["logDir"]: d["error"] for d in directories} == {
+            KafkaService.DATA_LOG_DIR_1: None,
+            log_dir: "org.apache.kafka.common.errors.KafkaStorageException"
+        }
